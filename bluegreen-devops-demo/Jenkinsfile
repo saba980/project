@@ -1,0 +1,96 @@
+pipeline {
+  agent any
+  options { timestamps() }
+
+  environment {
+    AWS_REGION = 'us-east-1'
+    TF_DIR     = 'terraform'
+    PKR_DIR    = 'packer'
+    AMI_NAME   = "nginx-bluegreen-${env.BUILD_ID}"
+    TFVARS     = "${env.TF_DIR}/terraform.tfvars"
+  }
+
+  stages {
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+
+    stage('Packer build AMI') {
+      steps {
+        dir("${PKR_DIR}") {
+          sh '''
+            packer init .
+            packer build -var ami_name="${AMI_NAME}" app.pkr.hcl | tee build.log
+          '''
+          script {
+            env.AMI_ID = sh(
+              script: '''
+                aws ec2 describe-images                   --owners self                   --filters "Name=name,Values=''' + "${AMI_NAME}" + '''"                   --query "Images[0].ImageId"                   --output text                   --region ${AWS_REGION}
+              ''',
+              returnStdout: true
+            ).trim()
+            echo "Built AMI_ID=${env.AMI_ID}"
+          }
+        }
+      }
+    }
+
+    stage('Terraform init') {
+      steps {
+        dir("${TF_DIR}") {
+          sh "terraform init -input=false"
+        }
+      }
+    }
+
+    stage('Deploy/Scale GREEN up') {
+      steps {
+        dir("${TF_DIR}") {
+          sh '''
+            cp terraform.tfvars.example ${TFVARS}
+            sed -i "s|ami_id\s*=.*|ami_id = \"${AMI_ID}\"|g" ${TFVARS}
+            sed -i "s|active_color\s*=.*|active_color = \"blue\"|g" ${TFVARS}
+            terraform apply -auto-approve -var ami_id="${AMI_ID}" -var active_color="blue"
+            aws autoscaling update-auto-scaling-group               --auto-scaling-group-name asg-green               --desired-capacity 1 --region ${AWS_REGION}
+          '''
+        }
+      }
+    }
+
+    stage('Health check GREEN') {
+      steps {
+        sh '''
+          echo "Waiting for GREEN targets to be healthy..."
+          TG_ARN=$(aws elbv2 describe-target-groups --names tg-green --region ${AWS_REGION} --query 'TargetGroups[0].TargetGroupArn' --output text)
+          for i in {1..30}; do
+            STATES=$(aws elbv2 describe-target-health --target-group-arn "$TG_ARN" --region ${AWS_REGION} --query 'TargetHealthDescriptions[*].TargetHealth.State' --output text || true)
+            echo "Health states: $STATES"
+            [[ "$STATES" == *healthy* ]] && exit 0
+            sleep 10
+          done
+          echo "GREEN never became healthy"; exit 1
+        '''
+      }
+    }
+
+    stage('Switch traffic to GREEN') {
+      steps {
+        dir("${TF_DIR}") {
+          sh 'terraform apply -auto-approve -var ami_id="${AMI_ID}" -var active_color="green"'
+        }
+      }
+    }
+
+    stage('Scale BLUE down') {
+      steps {
+        sh 'aws autoscaling update-auto-scaling-group --auto-scaling-group-name asg-blue --desired-capacity 0 --region ${AWS_REGION}'
+      }
+    }
+  }
+
+  post {
+    success {
+      echo "Deployment successful. Rollback: apply active_color=blue and scale BLUE to 1."
+    }
+  }
+}
